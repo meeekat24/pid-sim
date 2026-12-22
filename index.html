@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B 組溫控模擬 (1)：PID 溫度控制</title>
+<meta name="claude:search" content="互動式 PID 溫度控制模擬：鋁塊放在致冷晶片上，用 ON/OFF、P、PI、PID 控制器把溫度維持在設定值。可用滑桿調整設定溫度與 Kp、Ki、Kd，加入電扇擾動與感測雜訊，看 3D 鋁塊顏色變化和溫度、功率、PID 各項的即時曲線，並計算超越量、上升時間、安定時間與穩態誤差。普通物理實驗的溫控模擬網頁。">
+<!--
+  B 組溫控設計實驗（模擬組）—— 模擬 1：PID 溫度控制（網頁版）
+  由 PID溫度控制.py 改寫：物理模型與控制器逐行對應 Python 版。
+  直接用瀏覽器開啟即可；3D 畫面需要網路載入 three.js，圖表與模擬離線也能跑。
+
+  物理模型（集總熱容模型）
+      C dT/dt = Q(t) − G (T − T_env) − G_d (T − T_env)
+      晶片反應延遲：τ_a dQ/dt = u − Q
+      感測：純延遲 t_d，再經熱電偶時間常數 τ_s
+      PID：u = Kp e + Ki ∫e dt − Kd dT_s/dt
+-->
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<style>
+  :root {
+    --bg: #f4f5f8; --card: #ffffff; --ink: #1d2230; --muted: #5d6475; --line: #dfe2ea;
+    --accent: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+    font-size: 14px; line-height: 1.5;
+  }
+  header { padding: 16px 20px 4px; }
+  h1 { font-size: 19px; margin: 0; }
+  header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  main { padding: 10px 20px 24px; max-width: 1320px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .controls { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+  select, button {
+    font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid #c5cad6;
+    background: #fff; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  label.chk { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .sliders { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 6px 22px; }
+  .sl { display: grid; grid-template-columns: 92px 1fr 118px; align-items: center; gap: 8px; }
+  .sl input { width: 100%; accent-color: var(--accent); }
+  .sl .v { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .readout { font-variant-numeric: tabular-nums; }
+  .readout b { color: var(--ink); }
+  .grid { display: grid; grid-template-columns: minmax(0, 560fr) minmax(0, 620fr); gap: 12px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .chart h3 { font-size: 14px; margin: 0 0 2px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 16px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+  .chart canvas { width: 100%; display: block; }
+  #view3d { position: relative; height: 420px; border-radius: 8px; overflow: hidden; background: #edf0f7; padding: 0; }
+  #view3d canvas { display: block; }
+  .lbl { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; pointer-events: none; font-size: 12px; }
+  .lbl.big {
+    font-size: 14px; background: rgba(255,255,255,.88); border: 1px solid #999; border-radius: 4px;
+    padding: 3px 8px; text-align: center; font-variant-numeric: tabular-nums;
+  }
+  #msg3d { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); padding: 20px; text-align: center; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 12px; }
+  .hint i { font-style: normal; }
+</style>
+</head>
+<body>
+<header>
+  <h1>B 組溫控模擬 (1)：PID 溫度控制 —— 鋁塊 + 致冷晶片</h1>
+  <p>鋁塊放在致冷晶片 (TEC) 上，晶片下方是散熱片；熱電偶量鋁塊溫度，PID 控制器依誤差調整晶片的加熱／製冷功率。3D 畫面可用滑鼠拖曳旋轉、滾輪縮放。</p>
+</header>
+
+<main>
+  <section class="card controls">
+    <div class="row">
+      <span><b>控制模式：</b>
+        <select id="mode">
+          <option>ON/OFF</option><option>P</option><option>PI</option><option selected>PID</option>
+        </select>
+      </span>
+      <button id="btnRun" class="primary">暫停</button>
+      <button id="btnReset">重設</button>
+      <button id="btnDist">加入擾動（電扇吹 30 s）</button>
+      <label class="chk"><input type="checkbox" id="chkNoise"> 感測雜訊 ±0.05 °C</label>
+      <button id="btnCSV" title="把目前畫在圖上的資料存成 CSV，可用 Excel 開啟">下載資料 CSV</button>
+      <button id="btnCopy" title="把資料以 CSV 格式複製到剪貼簿，可直接貼到 Excel">複製資料</button>
+    </div>
+    <div class="sliders" id="sliders"></div>
+    <div class="readout"><b>即時讀數：</b><span id="readout"></span></div>
+    <div class="readout"><b>步階響應指標：</b><span id="metric"></span></div>
+  </section>
+
+  <div class="grid">
+    <div class="card" id="view3d">
+      <div id="msg3d">3D 畫面載入中…</div>
+      <div class="lbl" data-pos="3.9,0.1,0.8" style="color:#664000">熱電偶</div>
+      <div class="lbl" data-pos="-3.9,-0.9,2.2" style="color:#4d4d4d">致冷晶片</div>
+      <div class="lbl" data-pos="3.9,-2.3,2.6" style="color:#4d4d4d">散熱片</div>
+      <div class="lbl big" id="lblT" data-pos="0,1.7,0"></div>
+      <div class="lbl" id="lblFan" data-pos="-3.8,1.2,0" style="color:#1a4dcc;font-size:13px"></div>
+    </div>
+    <div class="card chart">
+      <h3>溫度–時間圖</h3>
+      <div class="legend" id="legT"></div>
+      <canvas id="cvT" style="height:372px"></canvas>
+    </div>
+    <div class="card chart">
+      <h3>晶片功率–時間圖（正 = 加熱、負 = 製冷）</h3>
+      <div class="legend" id="legQ"></div>
+      <canvas id="cvQ" style="height:260px"></canvas>
+    </div>
+    <div class="card chart">
+      <h3>PID 各項輸出（P + I + D = 控制器要求的功率）</h3>
+      <div class="legend" id="legPID"></div>
+      <canvas id="cvPID" style="height:260px"></canvas>
+    </div>
+  </div>
+
+  <p class="hint"><i>小提示：只用 P 控制時會有穩態誤差，理論值 e = G(SP − T_env) / (Kp + G)；加上 I 項才會消掉。
+  Ki 太大會震盪，Kd 可以壓住超越量。<br>看「PID 各項輸出」：剛開始 P 項最大；溫度快速上升時 D 項為負、提前踩煞車；
+  穩定後 P、D 都回到 0，只剩 I 項補上散熱需要的功率 G(SP − T_env)。</i></p>
+</main>
+
+<!-- ===================================================================
+     物理模型與控制器：不含任何繪圖，逐行對應 PID溫度控制.py
+     =================================================================== -->
+<script id="physics">
+function gauss() {           // 標準常態亂數（Box–Muller），對應 random.gauss(0, 1)
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+class AlBlockTEC {            // 鋁塊 + 致冷晶片 + 熱電偶 的溫度系統
+  constructor(T_env = 25.0) {
+    // 鋁塊 4 cm × 4 cm × 2 cm，ρ = 2.70 g/cm³ → m ≈ 86 g，c = 900 J/(kg·K)
+    this.m = 0.0864;           // kg
+    this.c = 900.0;            // J/(kg·K)
+    this.C = this.m * this.c;  // J/K ≈ 78 J/K
+    this.G = 0.25;             // W/K，對環境散熱熱導
+    this.Q_max = 40.0;         // W，晶片最大加熱功率
+    this.Q_min = -25.0;        // W，晶片最大製冷功率
+    this.tau_a = 6.0;          // s，晶片功率反應時間常數
+    this.t_delay = 2.0;        // s，熱從晶片傳到感測點的延遲
+    this.tau_s = 4.0;          // s，熱電偶時間常數
+    this.noise = 0.0;          // °C，感測雜訊標準差
+    this.T_env = T_env;
+    this.dt = 0.05;
+    this.reset();
+  }
+  reset() {
+    this.t = 0.0;
+    this.T = this.T_env;       // 鋁塊真實溫度
+    this.T_s = this.T_env;     // 熱電偶讀數
+    this.Q = 0.0;              // 晶片實際送入功率
+    this.G_dist = 0.0;         // 擾動散熱
+    const n = Math.max(1, Math.round(this.t_delay / this.dt));
+    this._buf = new Array(n).fill(this.T_env);   // 環形緩衝區 = Python 的 deque
+    this._i = 0;
+  }
+  step(u) {                  // 以控制量 u (W) 前進 dt，回傳加了雜訊的量測值
+    const dt = this.dt;
+    u = Math.min(this.Q_max, Math.max(this.Q_min, u));
+    this.Q += dt / this.tau_a * (u - this.Q);
+    this.T += dt * (this.Q - (this.G + this.G_dist) * (this.T - this.T_env)) / this.C;
+    const T_late = this._buf[this._i];          // 取出 t_delay 之前的溫度
+    this._buf[this._i] = this.T;
+    this._i = (this._i + 1) % this._buf.length;
+    this.T_s += dt / this.tau_s * (T_late - this.T_s);
+    this.t += dt;
+    return this.T_s + (this.noise > 0 ? gauss() * this.noise : 0.0);
+  }
+}
+
+class Controller {            // ON/OFF（繼電器）、P、PI、PID 四種控制器
+  constructor(Q_max, Q_min, Kp = 6.0, Ki = 0.04, Kd = 30.0, mode = "PID") {
+    this.Q_max = Q_max; this.Q_min = Q_min;
+    this.Kp = Kp; this.Ki = Ki; this.Kd = Kd;
+    this.mode = mode;
+    this.hyst = 0.5;           // °C，繼電器遲滯寬度（±）
+    this.tau_f = 1.0;          // s，微分項低通濾波
+    this.reset();
+  }
+  reset() {
+    this.I = 0.0; this.d = 0.0; this.prev = null; this.relay_on = false;
+    this.e = 0.0; this.uP = this.uI = this.uD = 0.0; this.u_raw = this.u_out = 0.0;
+  }
+  update(SP, meas, dt) {
+    const e = SP - meas;
+    this.e = e;
+    if (this.mode === "ON/OFF") {
+      if (meas < SP - this.hyst) this.relay_on = true;
+      else if (meas > SP + this.hyst) this.relay_on = false;
+      this.uP = this.uI = this.uD = 0.0;
+      this.u_raw = this.u_out = this.relay_on ? this.Q_max : 0.0;
+      return this.u_out;
+    }
+    // 微分項：對量測值微分（設定值跳變時不會暴衝），再低通濾波
+    if (this.prev === null) this.prev = meas;
+    const raw = -(meas - this.prev) / dt;
+    this.prev = meas;
+    this.d += dt / this.tau_f * (raw - this.d);
+
+    const uP = this.Kp * e;
+    const uI = (this.mode === "PI" || this.mode === "PID") ? this.Ki * this.I : 0.0;
+    const uD = this.mode === "PID" ? this.Kd * this.d : 0.0;
+    const u = uP + uI + uD;
+    const u_sat = Math.min(this.Q_max, Math.max(this.Q_min, u));
+    // 抗積分飽和：輸出頂到上限（或下限）時，不再往同方向累積
+    if (this.mode === "PI" || this.mode === "PID") {
+      if (u === u_sat || (u > this.Q_max && e < 0) || (u < this.Q_min && e > 0)) this.I += e * dt;
+    }
+    this.uP = uP; this.uI = uI; this.uD = uD;
+    this.u_raw = u; this.u_out = u_sat;
+    return u_sat;
+  }
+}
+
+// 不畫圖的快速模擬（對應 Python 的 simulate），回傳 {t, T, Ts, Q}
+function simulate(mode, Kp, Ki, Kd, SP = 40.0, t_end = 300.0, noise = 0.0, disturb = null) {
+  const p = new AlBlockTEC(); p.noise = noise;
+  const c = new Controller(p.Q_max, p.Q_min, Kp, Ki, Kd, mode);
+  let meas = p.T_s;
+  const out = { t: [], T: [], Ts: [], Q: [] };
+  while (p.t < t_end) {
+    if (disturb) p.G_dist = (disturb[0] <= p.t && p.t < disturb[1]) ? disturb[2] : 0.0;
+    const u = c.update(SP, meas, p.dt);
+    meas = p.step(u);
+    out.t.push(p.t); out.T.push(p.T); out.Ts.push(p.T_s); out.Q.push(p.Q);
+  }
+  return out;
+}
+</script>
+
+<!-- ===================================================================
+     介面、圖表與 3D 動畫
+     =================================================================== -->
+<script type="module">
+const $ = id => document.getElementById(id);
+const plant = new AlBlockTEC();
+const ctrl = new Controller(plant.Q_max, plant.Q_min);
+const state = { SP: 40.0, speed: 5, running: true, dist_until: -1.0 };
+let meas = plant.T_s;
+let nextPlot = 0.0;
+const PLOT_EVERY = 0.5;        // s，每隔多少模擬時間畫一個點
+const WINDOW = 200;            // s，圖表顯示的時間寬度（超過就捲動）
+
+// ---------------- 圖表資料 ----------------
+const KEYS = ["t", "SP", "T", "Ts", "Q", "u", "P", "I", "D", "uraw"];
+const data = Object.fromEntries(KEYS.map(k => [k, []]));
+function clearData() { KEYS.forEach(k => data[k].length = 0); }
+function pushData() {
+  const v = { t: plant.t, SP: state.SP, T: plant.T, Ts: meas, Q: plant.Q, u: ctrl.u_out,
+              P: ctrl.uP, I: ctrl.uI, D: ctrl.uD, uraw: ctrl.u_raw };
+  KEYS.forEach(k => data[k].push(v[k]));
+}
+
+const rgb = (r, g, b) => `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+const charts = [
+  { canvas: $("cvT"), legend: $("legT"), ymin: 10, ymax: 70, xtitle: "t (s)", ytitle: "T (°C)", series: [
+      { key: "SP", color: rgb(0.5, 0.5, 0.5), label: "設定值 SP" },
+      { key: "T",  color: "rgb(230,30,30)", label: "鋁塊真實溫度 T" },
+      { key: "Ts", color: "rgb(255,150,0)", label: "熱電偶讀數 T_s" } ] },
+  { canvas: $("cvQ"), legend: $("legQ"), ymin: -30, ymax: 45, xtitle: "t (s)", ytitle: "Q (W)", series: [
+      { key: "Q", color: "rgb(30,60,230)", label: "晶片實際功率 Q" },
+      { key: "u", color: rgb(0.55, 0.55, 0.55), label: "控制器輸出 u（飽和後）" } ] },
+  { canvas: $("cvPID"), legend: $("legPID"), auto: true, xtitle: "t (s)", ytitle: "輸出 (W)", series: [
+      { key: "P", color: rgb(0.15, 0.49, 0.88), label: "P 項 Kp·e" },
+      { key: "I", color: rgb(0.0, 0.72, 0.58), label: "I 項 Ki·∫e dt" },
+      { key: "D", color: rgb(0.95, 0.45, 0.19), label: "D 項 −Kd·dT_s/dt" },
+      { key: "uraw", color: rgb(0.2, 0.2, 0.2), label: "總和 u（飽和前）", width: 1 } ] },
+];
+charts.forEach(ch => ch.legend.innerHTML = ch.series
+  .map(s => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join(""));
+
+function niceStep(range, n) {
+  const raw = range / n, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+  return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
+}
+function lowerBound(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+function decimalsFor(step) { return Math.max(0, -Math.floor(Math.log10(step) + 1e-9)); }
+
+function drawChart(ch) {
+  const cv = ch.canvas, W = cv.clientWidth, H = cv.clientHeight;
+  if (!W || !H) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const m = { l: 54, r: 12, t: 8, b: 38 }, pw = W - m.l - m.r, ph = H - m.t - m.b;
+
+  const T = data.t, tNow = T.length ? T[T.length - 1] : 0;
+  const xmax = Math.max(WINDOW, tNow), xmin = xmax - WINDOW;
+  const i0 = Math.max(0, lowerBound(T, xmin) - 1);
+
+  let ymin = ch.ymin, ymax = ch.ymax;
+  if (ch.auto) {
+    let lo = Infinity, hi = -Infinity;
+    for (const s of ch.series) { const a = data[s.key];
+      for (let i = i0; i < a.length; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; } }
+    if (!isFinite(lo)) { lo = -1; hi = 1; }
+    lo = Math.min(lo, 0); hi = Math.max(hi, 0);
+    if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
+    const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
+    const st = niceStep(hi - lo, 5);
+    ymin = Math.floor(lo / st) * st; ymax = Math.ceil(hi / st) * st;
+  }
+  const X = t => m.l + (t - xmin) / (xmax - xmin) * pw;
+  const Y = v => m.t + (ymax - v) / (ymax - ymin) * ph;
+
+  // 格線與刻度
+  ctx.font = "11px system-ui, sans-serif"; ctx.lineWidth = 1;
+  const ys = niceStep(ymax - ymin, 6), yd = decimalsFor(ys);
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let v = Math.ceil(ymin / ys - 1e-9) * ys; v <= ymax + 1e-9; v += ys) {
+    const y = Math.round(Y(v)) + 0.5;
+    ctx.strokeStyle = Math.abs(v) < ys * 1e-6 ? "#9aa1b0" : "#eceef3";
+    ctx.beginPath(); ctx.moveTo(m.l, y); ctx.lineTo(m.l + pw, y); ctx.stroke();
+    ctx.fillStyle = "#5d6475"; ctx.fillText((Math.abs(v) < ys * 1e-6 ? 0 : v).toFixed(yd), m.l - 6, y);
+  }
+  const xs = niceStep(WINDOW, 8);
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (let v = Math.ceil(xmin / xs - 1e-9) * xs; v <= xmax + 1e-9; v += xs) {
+    const x = Math.round(X(v)) + 0.5;
+    ctx.strokeStyle = "#eceef3";
+    ctx.beginPath(); ctx.moveTo(x, m.t); ctx.lineTo(x, m.t + ph); ctx.stroke();
+    ctx.fillStyle = "#5d6475"; ctx.fillText(v.toFixed(0), x, m.t + ph + 5);
+  }
+  ctx.strokeStyle = "#c5cad6"; ctx.strokeRect(m.l + 0.5, m.t + 0.5, pw, ph);
+  ctx.fillStyle = "#1d2230"; ctx.font = "12px system-ui, sans-serif";
+  ctx.fillText(ch.xtitle, m.l + pw / 2, m.t + ph + 21);
+  ctx.save(); ctx.translate(13, m.t + ph / 2); ctx.rotate(-Math.PI / 2);
+  ctx.textBaseline = "middle"; ctx.fillText(ch.ytitle, 0, 0); ctx.restore();
+
+  // 曲線
+  ctx.save();
+  ctx.beginPath(); ctx.rect(m.l, m.t, pw, ph); ctx.clip();
+  ctx.lineJoin = "round";
+  for (const s of ch.series) {
+    const a = data[s.key];
+    if (a.length < 2) continue;
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 2;
+    ctx.beginPath();
+    for (let i = i0; i < a.length; i++) {
+      const x = X(T[i]), y = Y(a[i]);
+      if (i === i0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ---------------- 步階響應指標（每次改設定值重新計算） ----------------
+const metric = {};
+function newStep() {
+  Object.assign(metric, { t0: plant.t, T0: plant.T, SP: state.SP, peak: plant.T,
+                          t10: null, t90: null, t_last_out: plant.t });
+}
+function updateMetric() {
+  const T = plant.T, SP = metric.SP, T0 = metric.T0, span = SP - T0;
+  if (Math.abs(span) < 0.2) return;
+  const frac = (T - T0) / span;
+  if (metric.t10 === null && frac >= 0.1) metric.t10 = plant.t;
+  if (metric.t90 === null && frac >= 0.9) metric.t90 = plant.t;
+  if ((T - metric.peak) * span > 0) metric.peak = T;
+  if (Math.abs(T - SP) > 0.5) metric.t_last_out = plant.t;
+}
+
+// ---------------- 控制元件 ----------------
+$("mode").addEventListener("change", e => { ctrl.mode = e.target.value; ctrl.reset(); newStep(); });
+$("btnRun").addEventListener("click", e => {
+  state.running = !state.running;
+  e.target.textContent = state.running ? "暫停" : "繼續";
+});
+$("btnReset").addEventListener("click", () => {
+  plant.reset(); ctrl.reset();
+  meas = plant.T_s;
+  nextPlot = 0.0;
+  clearData();
+  state.dist_until = -1.0;
+  newStep();
+});
+$("btnDist").addEventListener("click", () => { state.dist_until = plant.t + 30.0; });
+$("chkNoise").addEventListener("change", e => { plant.noise = e.target.checked ? 0.05 : 0.0; });
+function csvText() {
+  const head = "t (s),SP (°C),T (°C),T_s (°C),Q (W),u (W),P (W),I (W),D (W),u_raw (W)";
+  const rows = data.t.map((_, i) => KEYS.map(k => +data[k][i].toFixed(4)).join(","));
+  return head + "\n" + rows.join("\n");
+}
+$("btnCopy").addEventListener("click", async e => {
+  const b = e.target;
+  try { await navigator.clipboard.writeText(csvText()); b.textContent = "已複製 ✓"; }
+  catch { b.textContent = "無法複製"; }
+  setTimeout(() => b.textContent = "複製資料", 1500);
+});
+$("btnCSV").addEventListener("click", () => {
+  const blob = new Blob(["﻿" + csvText()], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "PID溫控模擬資料.csv"; a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+const SLIDERS = [
+  { name: "設定溫度 SP", min: 15, max: 60, step: 0.5, val: state.SP, unit: " °C", dec: 1, set: v => { state.SP = v; newStep(); } },
+  { name: "模擬速度", min: 1, max: 20, step: 1, val: state.speed, unit: " 倍", dec: 0, set: v => { state.speed = v; } },
+  { name: "Kp", min: 0, max: 20, step: 0.1, val: ctrl.Kp, unit: " W/°C", dec: 1, set: v => { ctrl.Kp = v; } },
+  { name: "Ki", min: 0, max: 0.3, step: 0.005, val: ctrl.Ki, unit: " W/(°C·s)", dec: 3, set: v => { ctrl.Ki = v; } },
+  { name: "Kd", min: 0, max: 80, step: 1, val: ctrl.Kd, unit: " W·s/°C", dec: 0, set: v => { ctrl.Kd = v; } },
+];
+for (const s of SLIDERS) {
+  const row = document.createElement("div"); row.className = "sl";
+  row.innerHTML = `<span>${s.name}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${s.val}"><span class="v"></span>`;
+  const inp = row.querySelector("input"), out = row.querySelector(".v");
+  const show = v => out.textContent = "= " + v.toFixed(s.dec) + s.unit;
+  show(s.val);
+  inp.addEventListener("input", () => { const v = parseFloat(inp.value); s.set(v); show(v); });
+  $("sliders").appendChild(row);
+}
+
+// ---------------- 文字讀數 ----------------
+const sg = (v, d) => (v >= 0 ? "+" : "") + v.toFixed(d);
+function updateText() {
+  $("readout").innerHTML =
+    `t = ${plant.t.toFixed(1)} s　　真實溫度 T = ${plant.T.toFixed(2)} °C　　熱電偶 T_s = ${meas.toFixed(2)} °C　　` +
+    `誤差 e = ${sg(state.SP - meas, 2)} °C　　晶片功率 Q = ${sg(plant.Q, 1)} W<br>` +
+    `PID 各項：P = ${sg(ctrl.uP, 1)} W　I = ${sg(ctrl.uI, 1)} W　D = ${sg(ctrl.uD, 1)} W　→　總和 ${sg(ctrl.u_raw, 1)} W` +
+    `（晶片上限 ${sg(plant.Q_max, 0)}／${sg(plant.Q_min, 0)} W，超過會被截掉）`;
+
+  const span = metric.SP - metric.T0;
+  if (Math.abs(span) >= 0.2) {
+    const os = Math.max(0, (metric.peak - metric.SP) / span * 100);
+    const rise = (metric.t90 !== null && metric.t10 !== null) ? (metric.t90 - metric.t10).toFixed(1) + " s" : "—";
+    const settled = plant.t - metric.t_last_out > 20;
+    const settle = settled ? (metric.t_last_out - metric.t0).toFixed(1) + " s" : "尚未穩定";
+    const sse = settled ? sg(metric.SP - plant.T, 2) + " °C" : "—";
+    $("metric").textContent = `超越量 = ${os.toFixed(1)} %　　上升時間 (10→90 %) = ${rise}　　安定時間 (±0.5 °C) = ${settle}　　穩態誤差 = ${sse}`;
+  } else {
+    $("metric").textContent = "設定值與起始溫度太接近，無法計算";
+  }
+}
+
+// ---------------- 3D 畫面（three.js；載入失敗時其他功能照常） ----------------
+function hsvToRgb(h, s, v) {
+  const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+  return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][((i % 6) + 6) % 6];
+}
+function tempColor(T, lo = 15.0, hi = 60.0) {   // 溫度 → 顏色（藍 = 冷、紅 = 熱）
+  const x = Math.min(1, Math.max(0, (T - lo) / (hi - lo)));
+  return hsvToRgb(0.66 * (1 - x), 0.75, 0.95);
+}
+
+let view3d = null;
+async function init3D() {
+  const host = $("view3d");
+  try {
+    const THREE = await import("three");
+    const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+    const col = (r, g, b) => new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio || 1);
+    host.insertBefore(renderer.domElement, host.firstChild);
+    $("msg3d").remove();
+
+    const scene = new THREE.Scene();
+    scene.background = col(0.93, 0.94, 0.97);
+    // 對應 VPython：center=(0,−0.6,0)、forward=(−0.55,−0.45,−1)、range=5.2、視角 60°
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 200);
+    camera.position.set(4.03, 2.70, 7.34);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, -0.6, 0);
+    controls.enableDamping = true;
+    controls.update();
+
+    scene.add(new THREE.AmbientLight(0xffffff, 1.1));
+    const l1 = new THREE.DirectionalLight(0xffffff, 1.9); l1.position.set(2.2, 4.4, 8.8); scene.add(l1);
+    const l2 = new THREE.DirectionalLight(0xffffff, 0.6); l2.position.set(-8.8, -2.2, -4.4); scene.add(l2);
+
+    const mat = c => new THREE.MeshLambertMaterial({ color: col(...c) });
+    function addBox(size, pos, c) {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat(c));
+      mesh.position.set(...pos); scene.add(mesh); return mesh;
+    }
+    function addCyl(pos, axis, radius, c) {   // 和 VPython cylinder 一樣用起點 + 軸向量
+      const a = new THREE.Vector3(...axis), L = a.length();
+      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, L, 20), mat(c));
+      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), a.clone().normalize());
+      mesh.position.set(...pos).addScaledVector(a, 0.5); scene.add(mesh); return mesh;
+    }
+
+    // 散熱片
+    addBox([6, 0.3, 6], [0, -1.35, 0], [0.65, 0.67, 0.7]);
+    for (let i = 0; i < 11; i++) addBox([0.12, 1.2, 6], [-2.75 + 0.55 * i, -2.1, 0], [0.6, 0.62, 0.66]);
+    // 致冷晶片（白色陶瓷）與導線
+    addBox([4, 0.4, 4], [0, -1.0, 0], [0.97, 0.97, 0.95]);
+    addCyl([-1.6, -1.0, 2.0], [0, 0, 1.6], 0.06, [1, 0, 0]);
+    addCyl([1.6, -1.0, 2.0], [0, 0, 1.6], 0.06, [0.1, 0.1, 0.1]);
+    // 鋁塊
+    const block = addBox([4, 1.6, 4], [0, 0, 0], tempColor(plant.T));
+    // 熱電偶
+    addCyl([2.0, 0.1, 0.8], [1.8, 0, 0], 0.05, [0.85, 0.6, 0.1]);
+
+    // 熱流箭頭（桿 + 錐）
+    const arrowMat = new THREE.MeshLambertMaterial({ color: col(1, 0, 0) });
+    const shaftGeo = new THREE.CylinderGeometry(0.125, 0.125, 1, 20); shaftGeo.translate(0, 0.5, 0);
+    const headGeo = new THREE.ConeGeometry(0.25, 1, 24); headGeo.translate(0, 0.5, 0);
+    const arrow = new THREE.Group();
+    const shaft = new THREE.Mesh(shaftGeo, arrowMat), head = new THREE.Mesh(headGeo, arrowMat);
+    arrow.add(shaft, head); scene.add(arrow);
+    function setArrow(y0, L, c) {             // 從 (−2.6, y0, 0) 沿 y 方向畫長度 L（可為負）
+      const len = Math.abs(L);
+      arrow.visible = len > 0.02;
+      const hl = Math.min(0.75, len * 0.5);
+      shaft.scale.set(1, Math.max(1e-3, len - hl), 1);
+      head.position.y = len - hl; head.scale.set(1, Math.max(1e-3, hl), 1);
+      arrow.position.set(-2.6, y0, 0);
+      arrow.rotation.x = L < 0 ? Math.PI : 0;
+      arrowMat.color.copy(col(...c));
+    }
+
+    const labels = [...host.querySelectorAll(".lbl")].map(el => ({
+      el, p: new THREE.Vector3(...el.dataset.pos.split(",").map(Number)) }));
+    const tmp = new THREE.Vector3();
+
+    function resize() {
+      const w = host.clientWidth, h = host.clientHeight;
+      renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+    }
+    new ResizeObserver(resize).observe(host); resize();
+
+    view3d = {
+      update() {
+        block.material.color.copy(col(...tempColor(plant.T)));
+        const L = 1.6 * plant.Q / plant.Q_max;
+        if (plant.Q >= 0) setArrow(-1.0, Math.max(L, 0.01), [1, 0, 0]);
+        else setArrow(0.6, Math.min(L, -0.01), [0.1, 0.4, 1]);
+        controls.update();
+        renderer.render(scene, camera);
+        const w = host.clientWidth, h = host.clientHeight;
+        for (const { el, p } of labels) {
+          tmp.copy(p).project(camera);
+          el.style.left = ((tmp.x + 1) / 2 * w) + "px";
+          el.style.top = ((1 - tmp.y) / 2 * h) + "px";
+          el.style.display = tmp.z < 1 ? "" : "none";
+        }
+      }
+    };
+  } catch (err) {
+    console.error(err);
+    $("msg3d").textContent = "3D 畫面需要網路載入 three.js（目前無法載入）。模擬與圖表不受影響。";
+    host.querySelectorAll(".lbl").forEach(el => el.style.display = "none");
+  }
+}
+init3D();
+
+// ---------------- 主迴圈 ----------------
+newStep();
+let last = performance.now(), acc = 0;
+function frame(now) {
+  const rdt = Math.min(0.1, (now - last) / 1000);   // 分頁切走再回來時不要一次補太多
+  last = now;
+  if (state.running) {
+    acc += rdt * state.speed;                       // 模擬速度 = 每秒真實時間跑幾秒模擬時間
+    let n = Math.floor(acc / plant.dt + 1e-9);
+    acc -= n * plant.dt;
+    while (n-- > 0) {
+      plant.G_dist = plant.t < state.dist_until ? 0.6 : 0.0;
+      const u = ctrl.update(state.SP, meas, plant.dt);
+      meas = plant.step(u);
+      updateMetric();
+      if (plant.t >= nextPlot - 1e-9) { pushData(); nextPlot = plant.t + PLOT_EVERY; }
+    }
+  }
+  $("lblT").innerHTML = `鋁塊 T = ${plant.T.toFixed(2)} °C<br>設定 SP = ${state.SP.toFixed(1)} °C`;
+  $("lblFan").textContent = plant.G_dist > 0 ? "電扇吹中…" : "";
+  updateText();
+  charts.forEach(drawChart);
+  if (view3d) view3d.update();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
